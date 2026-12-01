@@ -259,7 +259,7 @@ body.pay .top{display:none}
 <div id="toast" hidden></div>
 <nav id="nav" aria-label="Navegação principal"></nav>
 <script>
-(function(){'use strict';
+(async function(){'use strict';
 /* ===== Modo catálogo (página do cliente) ===== */
 function b64e(o){return btoa(unescape(encodeURIComponent(JSON.stringify(o)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
 function b64d(t){t=String(t).replace(/-/g,'+').replace(/_/g,'/');while(t.length%4)t+='=';return JSON.parse(decodeURIComponent(escape(atob(t))));}
@@ -417,19 +417,158 @@ function migrate(o){
   });
   return o;
 }
-function load(){
-  var o=null;
-  try{var r=localStorage.getItem(KEY);if(r)o=JSON.parse(r);}catch(e){}
+function normalizeState(o){
   var f=fresh();if(!o)return f;
-  if(!o.logoV2)o.logo='';if(!o.myPhone||digits(String(o.myPhone)).length<10)o.myPhone='19993201352';
+  if(!Array.isArray(o.products)||!Array.isArray(o.customers)||!Array.isArray(o.sales))throw new Error('Dados inválidos');
+  if(!o.logoV2)o.logoV2=1;
+  if(!o.myPhone||digits(String(o.myPhone)).length<10)o.myPhone='19993201352';
   for(var k in f){if(!(k in o))o[k]=f[k];}
   if(o.biz==='Meu Negócio')o.biz=f.biz;
   o.products.forEach(function(p){if(!p.code){o.pseq++;p.code=o.pseq;}if(!p.unit)p.unit='UN';if(!p.kind)p.kind='produto';if(p.barcode==null)p.barcode='';if(p.cat==null)p.cat='';if(p.desc==null)p.desc='';if(p.launch==null)p.launch=false;if(p.feat==null)p.feat=false;if(p.promo==null)p.promo=false;if(p.promoPrice==null)p.promoPrice=0;if(p.catOn==null)p.catOn=true;});
   o.customers.forEach(function(c){if(!c.kind)c.kind='cliente';if(!c.status)c.status='aprovado';if(c.doc==null)c.doc='';if(c.email==null)c.email='';});
   return migrate(o);
 }
-var S=load();
-function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}ghSchedule();}
+/* ===== Armazenamento persistente (IndexedDB) =====
+   A chave antiga permanece intacta como cópia de segurança.
+   Vendas, estoque, parcelas e caixa são gravados juntos numa transação.
+   A revisão evita sobrescrever dados de outra janela do aplicativo. */
+var DB_NAME='caixafacil.persistente.v1', STORE='dados', RECORD='estado';
+var db=null, revision=0, pendingSaves=0, storageError=null, saveTail=Promise.resolve(true), latestSave=saveTail, saveSerial=0, saleSaving=false;
+function statusBox(mode,message){
+  var box=document.getElementById('storage-status');
+  if(!box){
+    box=document.createElement('aside');box.id='storage-status';
+    box.setAttribute('role','status');box.setAttribute('aria-live','polite');
+    box.style.cssText='position:fixed;z-index:120;top:calc(8px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:520px;padding:12px;border-radius:12px;font:600 14px/1.4 system-ui,sans-serif;box-shadow:0 2px 12px #0003;';
+    document.body.appendChild(box);
+  }
+  box.replaceChildren();
+  box.hidden=mode==='ok';
+  if(mode==='ok')return;
+  box.style.background=mode==='error'?'#fff0e5':'#e9f2f8';
+  box.style.color=mode==='error'?'#8b2416':'#12293f';
+  var p=document.createElement('div');p.textContent=message;box.appendChild(p);
+  function action(label,fn){
+    var b=document.createElement('button');b.type='button';b.className='btn';b.style.cssText='margin:8px 8px 0 0;min-height:36px;font-size:13px';b.textContent=label;
+    b.addEventListener('click',fn);box.appendChild(b);
+  }
+  if(mode==='error'){
+    if(storageError&&storageError.name==='ConflictError'){
+      action('Salvar backup desta sessão',function(){emergencyBackup();});
+      action('Reabrir dados salvos',function(){if(confirm('As alterações NÃO salvas desta sessão serão descartadas. Salve um backup antes. Continuar?'))location.reload();});
+    }else{
+      action('Tentar salvar novamente',function(){save().then(function(ok){if(ok)toast('Dados salvos com segurança');});});
+      action('Salvar backup desta sessão',function(){emergencyBackup();});
+    }
+  }
+}
+function emergencyBackup(){
+  try{
+    var url=URL.createObjectURL(new Blob([JSON.stringify(S)],{type:'application/json'})),a=document.createElement('a');
+    a.href=url;a.download='caixa-facil-recuperacao-'+today()+'.json';document.body.appendChild(a);a.click();a.remove();
+    setTimeout(function(){URL.revokeObjectURL(url);},4000);
+  }catch(e){alert('Não foi possível baixar a cópia. Mantenha o aplicativo aberto e tente novamente.');}
+}
+function openDatabase(){
+  return new Promise(function(resolve,reject){
+    if(!window.indexedDB){reject(new Error('IndexedDB indisponível'));return;}
+    var r=indexedDB.open(DB_NAME,1),done=false;
+    r.onupgradeneeded=function(){if(!r.result.objectStoreNames.contains(STORE))r.result.createObjectStore(STORE);};
+    r.onblocked=function(){if(!done){done=true;reject(new Error('Feche outras janelas do Caixa Fácil e tente novamente.'));}};
+    r.onerror=function(){if(!done){done=true;reject(r.error);}};
+    r.onsuccess=function(){if(done){r.result.close();return;}done=true;resolve(r.result);};
+  });
+}
+function rwTransaction(){
+  try{return db.transaction(STORE,'readwrite',{durability:'strict'});}catch(e){return db.transaction(STORE,'readwrite');}
+}
+function initializeState(){
+  return openDatabase().then(function(connection){
+    db=connection;
+    db.onversionchange=function(){db.close();};
+    return new Promise(function(resolve,reject){
+      var tx=rwTransaction(),store=tx.objectStore(STORE),result,rev=0,cause;
+      var req=store.get(RECORD);
+      req.onsuccess=function(){
+        try{
+          var existing=req.result;
+          if(existing!==undefined){
+            if(!existing||typeof existing.json!=='string'||!Number.isSafeInteger(existing.rev)||existing.rev<1)throw new Error('Registro inválido');
+            var parsed=JSON.parse(existing.json);
+            if(!parsed)throw new Error('Dados inválidos');
+            result=normalizeState(parsed);rev=existing.rev;
+          }else{
+            // Só consultar os dados antigos quando ainda não há estado no IndexedDB.
+            var legacy=localStorage.getItem(KEY);
+            var old=legacy===null?null:JSON.parse(legacy);
+            if(legacy!==null&&!old)throw new Error('Dados antigos inválidos');
+            result=normalizeState(old);rev=1;
+            store.put({json:JSON.stringify(result),rev:rev},RECORD);
+          }
+        }catch(e){cause=e;tx.abort();}
+      };
+      tx.oncomplete=function(){revision=rev;resolve(result);};
+      tx.onabort=function(){reject(cause||tx.error||new Error('Leitura ou migração interrompida'));};
+    });
+  });
+}
+function persistSnapshot(json){
+  return new Promise(function(resolve,reject){
+    var tx,store,cause,next;
+    try{tx=rwTransaction();store=tx.objectStore(STORE);}catch(e){reject(e);return;}
+    var req=store.get(RECORD);
+    req.onsuccess=function(){
+      try{
+        var current=req.result;
+        if(!current||current.rev!==revision){
+          cause=new Error('Outra janela alterou os dados');cause.name='ConflictError';tx.abort();return;
+        }
+        next=revision+1;store.put({json:json,rev:next},RECORD);
+      }catch(e){cause=e;tx.abort();}
+    };
+    tx.oncomplete=function(){revision=next;resolve(true);};
+    tx.onabort=function(){reject(cause||tx.error||new Error('Gravação interrompida'));};
+  });
+}
+function storageMessage(error){
+  if(error&&error.name==='ConflictError')return 'Outra janela já modificou os dados. Esta sessão NÃO foi salva. Faça um backup antes de reabrir; não registre a mesma venda novamente.';
+  return 'Falha ao salvar. As alterações estão apenas nesta sessão e podem ser perdidas ao fechar. Tente salvar novamente ou faça o backup antes de sair. Não repita uma venda que já aparece no histórico.';
+}
+function save(){
+  var serial=++saveSerial,json,serializationError;
+  try{json=JSON.stringify(S);}catch(e){serializationError=e;}
+  pendingSaves++;statusBox('pending','Salvando dados… aguarde antes de fechar.');
+  var work=saveTail.then(function(){
+    if(serializationError)throw serializationError;
+    return persistSnapshot(json);
+  }).then(function(){
+    pendingSaves--;
+    if(serial===saveSerial){storageError=null;statusBox('ok');ghSchedule();}
+    return true;
+  },function(error){
+    pendingSaves--;storageError=error||new Error('Falha ao salvar');
+    if(serial===saveSerial)statusBox('error',storageMessage(storageError));
+    return false;
+  });
+  saveTail=latestSave=work;
+  return work;
+}
+var S;
+try{
+  statusBox('pending','Carregando e protegendo seus dados…');
+  S=await initializeState();
+  statusBox('ok');
+}catch(e){
+  var launch=document.getElementById('storage-status');if(launch)launch.hidden=true;
+  var main=document.getElementById('main');
+  main.style.cssText='padding:24px;text-align:center';
+  main.innerHTML='<h2>Não consegui abrir seus dados</h2><p>Nenhum dado antigo foi apagado. Não desinstale o aplicativo nem limpe os dados do navegador. Feche outras janelas do Caixa Fácil e tente novamente.</p><button type="button" class="btn primary">Tentar novamente</button>';
+  main.querySelector('button').addEventListener('click',function(){location.reload();});
+  return;
+}
+window.addEventListener('beforeunload',function(e){
+  if(pendingSaves||storageError){e.preventDefault();e.returnValue='';}
+});
 
 var view='home',routeName='home',tab='receber',depth=0,openSec={};
 var cart=[];
@@ -518,7 +657,12 @@ alert:'<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>'
 };
 function ic(n,s){s=s||22;return '<svg class="ic" width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+ICONS[n]+'</svg>';}
 
-function toast(msg,ms){var t=$('#toast');t.textContent=msg;t.hidden=false;clearTimeout(toast._t);toast._t=setTimeout(function(){t.hidden=true;},ms||2400);}
+function toast(msg,ms){
+  if(pendingSaves){var requested=latestSave;requested.then(function(ok){if(ok&&!storageError&&requested===latestSave)showToast(msg,ms);});return;}
+  if(storageError&&/salv[oa]|registrad[oa]|restaurad[oa]|excluíd[oa]|apagados|alterada|adicionados|cancelada/i.test(msg))return;
+  showToast(msg,ms);
+}
+function showToast(msg,ms){var t=$('#toast');t.textContent=msg;t.hidden=false;clearTimeout(toast._t);toast._t=setTimeout(function(){t.hidden=true;},ms||2400);}
 function openSheet(html){var s=$('#sheet');s.innerHTML='<div class="scrim" data-act="close"></div><div class="panel" role="dialog" aria-modal="true">'+html+'</div>';s.hidden=false;}
 function closeSheet(){if(typeof stopScanner==='function')stopScanner();var s=$('#sheet');s.hidden=true;s.innerHTML='';}
 function head(title){return '<div class="head"><h1>'+esc(title)+'</h1><button class="tbtn" style="color:var(--fg)" data-act="close" aria-label="Fechar">'+ic('x')+'</button></div>';}
@@ -1054,7 +1198,7 @@ function vAvisos(){
 }
 function vDados(){
   var hasEx=S.products.concat(S.customers).some(function(x){return x.ex;});
-  return ph('Backup e dados',null,'Os dados ficam guardados neste aparelho, no navegador. Faça uma cópia de segurança de vez em quando.')+
+  return ph('Backup e dados',null,'Os dados ficam guardados neste aparelho, no IndexedDB. Faça uma cópia de segurança regularmente; eles não são sincronizados pela internet.')+
   '<div class="list"><button class="btn primary block" data-act="backupfile">Salvar backup em arquivo</button><p class="small mut" style="margin:0">'+(S.lastBackup?'Último backup: '+fdate(S.lastBackup)+'.':'Você ainda não fez backup.')+' Guarde o arquivo no Google Drive ou mande para o seu WhatsApp.</p><button class="btn block" data-act="backup">Copiar backup (texto)</button><button class="btn block" data-act="restore-open">Restaurar backup</button>'+(hasEx?'<button class="btn block" data-act="rm-examples">Remover exemplos</button>':'<button class="btn block" data-act="examples">Carregar exemplos</button>')+'<button class="btn danger block" data-act="wipe">Apagar todos os dados</button></div>';
 }
 
@@ -1302,6 +1446,7 @@ function ghHash(t){var h=5381,i;for(i=0;i<t.length;i++)h=((h<<5)+h+t.charCodeAt(
 function ghSchedule(){var c=ghCfg();if(!c.t)return;clearTimeout(ghTimer);ghTimer=setTimeout(function(){ghPublish(false);},2500);}
 function ghFlush(){var c=ghCfg();if(!c.t)return;clearTimeout(ghTimer);ghPublish(false);}
 function ghPublish(manual){
+  if(pendingSaves||storageError){if(manual)showToast('Salve os dados antes de publicar a revista.',5000);return Promise.resolve();}
   var c=ghCfg(),rp=ghRepo();
   if(!c.t||!rp)return Promise.resolve();
   if(ghBusy){ghSchedule();return Promise.resolve();}
@@ -1984,7 +2129,9 @@ function addToCart(id,q){
   if(cur+q>stockOf(p)){toast('Estoque insuficiente');return false;}
   if(c)c.qty+=q;else cart.push({pid:id,qty:q});render();return true;
 }
-function finish(){
+async function finish(){
+  if(saleSaving)return;
+  if(storageError){showToast('Resolva o aviso de salvamento antes de registrar outra venda.',5000);return;}
   if(!cart.length){toast('Adicione produtos ao carrinho');return;}
   if(!pdv.split&&!pdv.method){toast('Escolha a forma de pagamento');return;}
   var t=pdvTotals();
@@ -2011,9 +2158,17 @@ function finish(){
     parts.forEach(function(v,k){S.entries.push({id:uid(),type:'receber',desc:'Venda #'+sale.no+(n>1?' · '+(k+1)+'/'+n:''),amount:v,due:addEvery(first,k,ev),paid:false,saleId:sale.id,customerId:sale.customerId,n:k+1,of:n,payments:[],credit:0});});
   }else if(pdv.split){sale.pays.forEach(function(q){S.moves.push({id:uid(),ts:Date.now(),date:today(),account:q.method==='dinheiro'?'caixa':'conta',amount:q.amount,desc:'Venda #'+sale.no+' ('+METHODS[q.method]+')',saleId:sale.id});});}
   else{S.moves.push({id:uid(),ts:Date.now(),date:today(),account:pdv.method==='dinheiro'?'caixa':'conta',amount:t.total,desc:'Venda #'+sale.no,saleId:sale.id});}
-  S.sales.push(sale);if(pdv.orderId){var od=S.orders.find(function(x){return x.id===pdv.orderId;});if(od){od.status='vendido';od.saleNo=sale.no;}}save();
+  S.sales.push(sale);if(pdv.orderId){var od=S.orders.find(function(x){return x.id===pdv.orderId;});if(od){od.status='vendido';od.saleNo=sale.no;}}
+  saleSaving=true;
+  var committed=save();
+  // A venda fica na memória se falhar, evitando duplicação ao tocar novamente.
   cart=[];pdv=pdvNew();
-  go('pdv');toast('Venda #'+sale.no+' registrada');sheetSale(sale.id);
+  var ok=await committed;
+  saleSaving=false;
+  go('pdv');
+  if(ok){showToast('Venda #'+sale.no+' registrada');sheetSale(sale.id);}
+  else{showToast('Venda #'+sale.no+' NÃO salva. Use o aviso para tentar novamente; não repita a venda.',8000);}
+
 }
 function cancelSale(id){
   var s=S.sales.find(function(x){return x.id===id;});if(!s||s.canceled)return;
@@ -2033,12 +2188,12 @@ function examples(){
 }
 function rmExamples(){S.products=S.products.filter(function(p){return !p.ex;});S.customers=S.customers.filter(function(c){return !c.ex;});cart=cart.filter(function(c){return prod(c.pid);});save();closeSheet();render();toast('Exemplos removidos');}
 function backup(){
-  var txt=JSON.stringify(S).replace(/"logo":"[^"]*"/,'"logo":""');
+  var txt=JSON.stringify(S);
   var fb=function(){openSheet(head('Backup')+'<div class="field"><label for="bk">Copie todo o texto abaixo e guarde</label><textarea id="bk" rows="8" readonly>'+esc(txt)+'</textarea></div>');var t=$('#bk');if(t){t.focus();t.select();}};
   try{navigator.clipboard.writeText(txt).then(function(){toast('Backup copiado. Cole em um lugar seguro.');},fb);}catch(e){fb();}
 }
 function backupFile(){
-  var d=JSON.parse(JSON.stringify(S));d.logo='';
+  var d=JSON.parse(JSON.stringify(S));
   var txt=JSON.stringify(d),name='caixa-facil-backup-'+today()+'.json',blob=new Blob([txt],{type:'application/json'});
   var done=function(){S.lastBackup=today();save();toast('Backup salvo: '+name,4000);if(view==='dados')render();};
   if(DL){DL.save({filename:name,data:blob}).then(done,function(e){if(!e||e.code!=='declined')toast('Não foi possível salvar o arquivo');});return;}
@@ -2047,7 +2202,7 @@ function backupFile(){
 function restoreData(txt){
   var o2=JSON.parse(txt),f0=fresh();if(!Array.isArray(o2.products)||!Array.isArray(o2.sales))throw 0;
   for(var key in f0){if(!(key in o2))o2[key]=f0[key];}
-  o2.logo=S.logo||'';o2.logoV2=1;S=migrate(o2);cart=[];save();closeSheet();go('home');toast('Backup restaurado');
+  if(!o2.logo)o2.logo=S.logo||'';o2.logoV2=1;S=migrate(o2);cart=[];save();closeSheet();go('home');toast('Backup restaurado');
 }
 function restoreOpen(){openSheet(head('Restaurar backup')+'<form data-form="restore"><div class="field"><label for="rt">Cole aqui o texto do backup</label><textarea id="rt" name="data" rows="7" required></textarea></div><p class="small mut" style="margin:0">Isso substitui os dados atuais.</p><button class="btn primary block" type="submit">Restaurar</button></form><div class="field"><label for="rfile">Ou escolha o arquivo de backup</label><input id="rfile" type="file" accept=".json,application/json,text/plain"></div>');}
 function refreshLists(){
@@ -2292,7 +2447,7 @@ document.addEventListener('submit',function(ev){
     if(pid){closeSheet();go('pedidos');render();toast('Pedido recebido');}
     else{var pm=$('#pomsg');if(pm)pm.textContent='Não consegui entender esse pedido. Copie a mensagem inteira que o cliente enviou, do começo ao fim.';}
   }else if(k==='restore'){
-    try{var o2=JSON.parse(d.data),f0=fresh();if(!Array.isArray(o2.products)||!Array.isArray(o2.sales))throw 0;for(var key in f0){if(!(key in o2))o2[key]=f0[key];}S=migrate(o2);cart=[];save();closeSheet();go('home');toast('Backup restaurado');}
+    try{restoreData(d.data);}
     catch(e){toast('Texto de backup inválido');}
   }
 });
