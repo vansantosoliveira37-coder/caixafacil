@@ -2270,12 +2270,14 @@ document.addEventListener('click',function(ev){
       var dp=S.entries.find(function(x){return x.id===id;});
       if(!dp||dp.paid||eGot(dp)>0.004||(dp.credit||0)>0.004){toast('Esta parcela já tem pagamento e não pode ser apagada');break;}
       var dk=gKey(dp),dtype=dp.type,dval=eRem(dp);
+      var dother=S.entries.filter(function(x){return x.id!==id&&x.type===dtype&&gKey(x)===dk&&!x.paid&&eGot(x)<0.004&&(x.credit||0)<0.004;}).sort(function(a,b){return (a.n||0)-(b.n||0)||(a.due<b.due?-1:1);});
+      if(dp.saleId&&dother.length){var dparts=splitAmount(r2(dval+sum(dother,function(x){return x.amount;})),dother.length);dother.forEach(function(x,i){x.amount=dparts[i];});}
       S.entries=S.entries.filter(function(x){return x.id!==id;});
       var dg=S.entries.filter(function(x){return x.type===dtype&&gKey(x)===dk;}).sort(function(a,b){return (a.n||0)-(b.n||0)||(a.due<b.due?-1:1);});
       if(dp.saleId)dg.forEach(function(x,i){x.n=i+1;x.of=dg.length;var base=x.desc.replace(/ · \d+\/\d+$/,'');x.desc=dg.length>1?base+' · '+(i+1)+'/'+dg.length:base;});
       save();render();
       if(dg.length&&dp.saleId)sheetGroup(dk);else closeSheet();
-      toast('Parcela de '+money(dval)+' apagada');
+      toast(dp.saleId&&dother.length?'Parcela apagada. '+money(dval)+' dividido nas outras '+dother.length:'Parcela de '+money(dval)+' apagada',4000);
     }break;
     case 'undopay':if(armed(el,'Toque de novo para desfazer')){undoPay(id,el.dataset.pid);render();sheetEntryDetail(id);toast('Pagamento desfeito');}break;
     case 'payprev':inclPrev=!inclPrev;sheetPay(id,el.dataset.pid||undefined);break;
