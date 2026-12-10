@@ -2096,7 +2096,7 @@ function sheetEntryDetail(id){
   }else if(e.paid&&cr>0.004){
     h+='<p class="small mut" style="margin:0">Esta parcela foi quitada com o desconto de pagamentos a mais de parcelas anteriores.</p>';
   }
-  h+='<button class="btn danger block" data-act="del-entry" data-id="'+id+'">Excluir conta</button>';
+  h+=(rec&&e.saleId&&!e.paid)?'<button class="btn danger block" data-act="delparc" data-id="'+id+'">Apagar esta parcela</button>':'<button class="btn danger block" data-act="del-entry" data-id="'+id+'">Excluir conta</button>';
   openSheet(h);
 }
 function sheetAddItems(id){
@@ -2266,6 +2266,17 @@ document.addEventListener('click',function(ev){
     case 'bsent':var be=S.entries.find(function(x){return x.id===id;});if(be){be.charged=today();save();el.textContent='Enviado ✓';el.style.opacity='.6';}break;
     case 'grp':sheetGroup(id);break;
     case 'nophone':toast(id?'Cadastre o telefone do cliente para enviar o lembrete.':'Esta conta não tem cliente.',3500);if(id)sheetCust(id);break;
+    case 'delparc':if(armed(el,'Toque de novo para apagar')){
+      var dp=S.entries.find(function(x){return x.id===id;});
+      if(!dp||dp.paid||eGot(dp)>0.004||(dp.credit||0)>0.004){toast('Esta parcela já tem pagamento e não pode ser apagada');break;}
+      var dk=gKey(dp),dtype=dp.type,dval=eRem(dp);
+      S.entries=S.entries.filter(function(x){return x.id!==id;});
+      var dg=S.entries.filter(function(x){return x.type===dtype&&gKey(x)===dk;}).sort(function(a,b){return (a.n||0)-(b.n||0)||(a.due<b.due?-1:1);});
+      if(dp.saleId)dg.forEach(function(x,i){x.n=i+1;x.of=dg.length;var base=x.desc.replace(/ · \d+\/\d+$/,'');x.desc=dg.length>1?base+' · '+(i+1)+'/'+dg.length:base;});
+      save();render();
+      if(dg.length&&dp.saleId)sheetGroup(dk);else closeSheet();
+      toast('Parcela de '+money(dval)+' apagada');
+    }break;
     case 'undopay':if(armed(el,'Toque de novo para desfazer')){undoPay(id,el.dataset.pid);render();sheetEntryDetail(id);toast('Pagamento desfeito');}break;
     case 'payprev':inclPrev=!inclPrev;sheetPay(id,el.dataset.pid||undefined);break;
     case 'notaprev':inclPrev=!inclPrev;sheetNota(id);break;
