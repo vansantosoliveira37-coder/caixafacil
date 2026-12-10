@@ -2073,6 +2073,13 @@ function sheetEntryDetail(id){
     '<div class="sum"><span class="mut">Situação</span><b>'+st+'</b></div></div>';
   if(!e.paid){
     h+='<form data-form="due" class="card"><h2>Alterar data de pagamento</h2><input type="hidden" name="id" value="'+id+'"><div class="field"><label for="due-d">Nova data de vencimento</label><input id="due-d" name="due" type="date" value="'+e.due+'"></div><button class="btn block" type="submit">Salvar nova data</button></form>';
+    if(g<0.004&&cr<0.004&&r>=0.02){
+      h+='<form data-form="moreparc" class="card"><h2>Adicionar mais parcelas</h2><input type="hidden" name="id" value="'+id+'"><p class="small mut" style="margin:0">Divide os '+brl.format(r)+' que faltam em mais parcelas. O valor total não muda.</p>'+
+        '<div class="grid2"><div class="field"><label for="mp-n">Dividir em</label><select id="mp-n" name="n">'+[2,3,4,5,6,7,8,9,10,11,12].map(function(i){return '<option value="'+i+'">'+i+'x</option>';}).join('')+'</select></div>'+
+        '<div class="field"><label for="mp-e">A cada</label><select id="mp-e" name="every"><option value="mensal">Mês</option><option value="quinzenal">15 dias</option><option value="semanal">Semana</option></select></div></div>'+
+        '<div class="field"><label for="mp-d">Vencimento da 1ª parcela</label><input id="mp-d" name="due" type="date" value="'+e.due+'"></div>'+
+        '<button class="btn block" type="submit">Dividir em mais parcelas</button></form>';
+    }
     var pv=payPreview(e,r);
     h+='<form data-form="pay" class="card"><h2>'+(rec?'Registrar recebimento':'Registrar pagamento')+'</h2><input type="hidden" name="id" value="'+id+'">'+
       '<div class="field"><label for="pay-v">'+(rec?'Valor que o cliente deu (R$)':'Valor pago (R$)')+'</label><input id="pay-v" name="v" inputmode="decimal" value="'+r.toFixed(2).replace('.',',')+'"></div>'+
@@ -2404,6 +2411,19 @@ document.addEventListener('submit',function(ev){
     var de=S.entries.find(function(x){return x.id===d.id;});if(!de)return;
     if(!d.due){toast('Escolha a nova data');return;}
     de.due=d.due;save();render();sheetEntryDetail(de.id);toast('Data alterada para '+fdate(de.due));
+  }else if(k==='moreparc'){
+    var me=S.entries.find(function(x){return x.id===d.id;});if(!me||me.paid)return;
+    var mn=parseInt(d.n,10),mr=eRem(me);
+    if(!(mn>=2&&mn<=12)||!d.due){toast('Escolha em quantas parcelas e o vencimento');return;}
+    if(eGot(me)>0.004||(me.credit||0)>0.004||mr<0.02){toast('Esta parcela já tem pagamento. Registre o pagamento antes.',4000);return;}
+    var mev=d.every||'mensal',mparts=splitAmount(mr,mn),mkey=gKey(me);
+    me.amount=mparts[0];me.due=d.due;me.n=(me.n||1);
+    for(var mk=1;mk<mn;mk++){
+      S.entries.push({id:uid(),type:me.type,desc:me.desc,amount:mparts[mk],due:addEvery(d.due,mk,mev),paid:false,saleId:me.saleId,customerId:me.customerId,n:me.n+mk/100,of:me.of||1,payments:[],credit:0});
+    }
+    var mg=S.entries.filter(function(x){return x.type===me.type&&gKey(x)===mkey;}).sort(function(a,b){return (a.n||0)-(b.n||0)||(a.due<b.due?-1:1);});
+    mg.forEach(function(x,i){x.n=i+1;x.of=mg.length;var base=x.desc.replace(/ · \d+\/\d+$/,'');x.desc=mg.length>1?base+' · '+(i+1)+'/'+mg.length:base;});
+    save();render();sheetEntryDetail(me.id);toast('Parcela dividida em '+mn+'x');
   }else if(k==='addit'){
     var as=S.sales.find(function(x){return x.id===d.id;});if(!as||as.canceled)return;
     var add=[],bad=null;
