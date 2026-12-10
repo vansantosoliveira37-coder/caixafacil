@@ -1129,6 +1129,9 @@ function sheetGroup(key){
     var g=eGot(e),partial=!e.paid&&g>0.004,late=!e.paid&&e.due<today(),cr=e.credit||0;
     var tx=e.paid?['Pago','var(--ok)']:partial?['Falta '+money(eRem(e)),'#9a6200']:['Não pago',late?'var(--bad)':'var(--mut)'];
     return '<button class="item" data-act="entry" data-id="'+e.id+'" data-grp="'+esc(key)+'"><span style="color:'+(e.paid?'var(--ok)':'var(--mut)')+'">'+ic(e.paid?'checkc':'calendar',30)+'</span><div class="grow"><div style="font-size:17px">'+(n>1?'Parcela '+e.n+' de '+e.of:'Parcela única')+'</div><div class="small mut">'+fdate(e.due)+(cr>0.004?' · desconto -'+money(cr):'')+'</div></div><div class="rcol"><span class="v num">'+money(eDue(e))+'</span><span style="font-weight:700;color:'+tx[1]+'">'+tx[0]+'</span></div><span style="font-size:22px;color:#00694a">›</span></button>';}).join('')+'</div></div>';
+  if(sale&&!sale.canceled&&sale.method==='fiado'&&r2(sale.total-total)>0.004){
+    h+='<div class="card" style="border-color:var(--warn)"><h2>Valor das parcelas diferente da venda</h2><p class="small" style="margin:0">A venda é de '+money(sale.total)+', mas as parcelas somam '+money(total)+'. Faltam '+money(r2(sale.total-total))+'.</p><button class="btn primary block" data-act="fixparc" data-id="'+esc(key)+'">Acertar parcelas para '+money(sale.total)+'</button></div>';
+  }
   var cleanOpen=es.filter(function(e){return !e.paid&&eGot(e)<0.004&&(e.credit||0)<0.004;});
   if(cleanOpen.length){
     h+='<form data-form="moreparcs" class="card"><h2>Adicionar mais parcelas</h2><input type="hidden" name="key" value="'+esc(key)+'"><p class="small mut" style="margin:0">Hoje faltam '+cleanOpen.length+' parcela'+(cleanOpen.length>1?'s':'')+' sem pagamento, somando '+money(sum(cleanOpen,eRem))+'. Elas serão divididas em mais parcelas iguais. O valor total não muda.</p>'+
@@ -2266,6 +2269,22 @@ document.addEventListener('click',function(ev){
     case 'bsent':var be=S.entries.find(function(x){return x.id===id;});if(be){be.charged=today();save();el.textContent='Enviado ✓';el.style.opacity='.6';}break;
     case 'grp':sheetGroup(id);break;
     case 'nophone':toast(id?'Cadastre o telefone do cliente para enviar o lembrete.':'Esta conta não tem cliente.',3500);if(id)sheetCust(id);break;
+    case 'fixparc':{
+      var fk=id,fes=gEntries(fk),fsale=fes.length&&fes[0].saleId&&S.sales.find(function(x){return x.id===fes[0].saleId;});
+      if(!fsale)break;
+      var fdiff=r2(fsale.total-sum(fes,function(x){return x.amount;}));
+      if(fdiff<=0.004){toast('As parcelas já estão certas');break;}
+      var fcl=fes.filter(function(x){return !x.paid&&eGot(x)<0.004&&(x.credit||0)<0.004;});
+      if(fcl.length){
+        var fparts=splitAmount(r2(sum(fcl,function(x){return x.amount;})+fdiff),fcl.length);
+        fcl.forEach(function(x,i){x.amount=fparts[i];});
+      }else{
+        var flast=fes[fes.length-1];
+        S.entries.push({id:uid(),type:'receber',desc:flast.desc,amount:fdiff,due:addMonths(flast.due,1),paid:false,saleId:flast.saleId,customerId:flast.customerId,n:(flast.n||0)+1,of:fes.length+1,payments:[],credit:0});
+        var fg=gEntries(fk);fg.forEach(function(x,i){x.n=i+1;x.of=fg.length;var b=x.desc.replace(/ · \d+\/\d+$/,'');x.desc=fg.length>1?b+' · '+(i+1)+'/'+fg.length:b;});
+      }
+      save();render();sheetGroup(fk);toast('Parcelas acertadas: total '+money(fsale.total));
+    }break;
     case 'delparc':if(armed(el,'Toque de novo para apagar')){
       var dp=S.entries.find(function(x){return x.id===id;});
       if(!dp||dp.paid||eGot(dp)>0.004||(dp.credit||0)>0.004){toast('Esta parcela já tem pagamento e não pode ser apagada');break;}
